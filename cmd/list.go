@@ -2,8 +2,6 @@ package cmd
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -19,20 +17,14 @@ var (
 )
 
 var listCmd = &cobra.Command{
-	Use:   "list",
+	Use:   "list [query]",
 	Short: "List tasks. Supports qlvm filter expressions.",
 	Example: `  grit list
-  grit list --query "status = 'open'"
-  grit list -q ".bug AND @open"
-  grit list -q "title ~ 'auth'"
-  grit list -q "NOT @closed"`,
+  grit list ".bug AND @open"
+  grit list "@open AND NOT blocked"
+  grit list "title ~ 'auth'"
+  grit list "NOT @closed"`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		files, err := filepath.Glob(TaskDir + "/*.md")
-		if err != nil || len(files) == 0 {
-			fmt.Println("grit: no tasks. run `grit add`")
-			return nil
-		}
-
 		query := listQuery
 		if query == "" {
 			query = "@open"
@@ -40,67 +32,39 @@ var listCmd = &cobra.Command{
 		if len(args) > 0 {
 			query = args[0]
 		}
-
 		cq, err := gritEngine.Compile(query)
 		if err != nil {
 			return fmt.Errorf("invalid query: %w", err)
 		}
 
-		cache := LoadState()
-		dirty := false
-		var tasks []Task
-
-		for _, f := range files {
-			info, err := os.Stat(f)
-			if err != nil {
-				continue
-			}
-			mtime := info.ModTime().UnixNano()
-			entry, found := findEntryByFilename(cache, f)
-
-			if found && entry.MTime == mtime {
-				tasks = append(tasks, entry.ToTask(f))
-				continue
-			}
-
-			t, err := ParseTask(f)
-			if err != nil {
-				continue
-			}
-			cache[t.ID], err = EntryFromTask(t, mtime)
-			if err != nil {
-				return err
-			}
-
-			dirty = true
-			tasks = append(tasks, t)
-		}
-
-		if dirty {
-			_ = SaveState(cache)
-		}
-
-		out, err := qlvm.FilterCompiled(cq, tasks, taskResolver)
+		tasks, err := loadTasks()
 		if err != nil {
 			return err
 		}
+		if len(tasks) == 0 {
+			fmt.Println("grit: no tasks. run `grit add`")
+			return nil
+		}
 
+		out, err := qlvm.FilterCompiled(cq, tasks, newResolver(tasks))
+		if err != nil {
+			return err
+		}
 		if len(out) == 0 {
 			fmt.Println("grit: no matching tasks.")
 			return nil
 		}
 
-		if listExec == "" {
-			sortTasks(out, listSort)
-			if isPiped() {
-				renderPiped(out)
-			} else {
-				renderTable(out)
-			}
-			return nil
+		if listExec != "" {
+			return execBatch(out, listExec, listConfirm)
 		}
-
-		return execBatch(out, listExec, listConfirm)
+		sortTasks(out, listSort)
+		if isPiped() {
+			renderPiped(out)
+		} else {
+			renderTable(out)
+		}
+		return nil
 	},
 }
 
@@ -111,7 +75,7 @@ func init() {
 	listCmd.Flags().StringVarP(&listSort, "sort", "s", "created", "sort field: created, modified (append :asc for ascending)")
 	listCmd.RegisterFlagCompletionFunc("sort", sortCompletionFn)
 
-	listCmd.Flags().StringVarP(&listExec, "exec", "x", "", "batch action to apply: close, reopen, delete")
+	listCmd.Flags().StringVarP(&listExec, "exec", "x", "", "batch action to apply: close, reopen, delete, tag:<name>, untag:<name>")
 	listCmd.Flags().BoolVar(&listConfirm, "confirm", false, "confirm destructive batch operation")
 	listCmd.RegisterFlagCompletionFunc("exec", execCompletionFn)
 
@@ -120,7 +84,7 @@ func init() {
 
 func sortTasks(tasks []Task, by string) {
 	asc := strings.HasSuffix(by, ":asc")
-	field := strings.TrimSuffix(by, ":asc")
+	field, _, _ := strings.Cut(by, ":")
 
 	sort.Slice(tasks, func(i, j int) bool {
 		var a, b int64
@@ -135,24 +99,4 @@ func sortTasks(tasks []Task, by string) {
 		}
 		return a > b
 	})
-}
-
-func findEntryByFilename(cache map[uint64]StateEntry, path string) (StateEntry, bool) {
-	base := filepath.Base(path)
-	var id uint64
-	_, err := fmt.Sscanf(base, "%d-", &id)
-	if err != nil {
-		return StateEntry{}, false
-	}
-	e, ok := cache[id]
-	return e, ok
-}
-
-func hasTag(tags []string, tag string) bool {
-	for _, t := range tags {
-		if strings.EqualFold(t, tag) {
-			return true
-		}
-	}
-	return false
 }

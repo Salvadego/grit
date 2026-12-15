@@ -109,16 +109,23 @@ func isRelationValueContext(q string) bool {
 		strings.HasSuffix(q, "!")
 }
 
+// completionTasks loads tasks for shell completion; errors mean no candidates.
+func completionTasks() []Task {
+	tasks, err := loadTasks()
+	if err != nil {
+		return nil
+	}
+	return tasks
+}
+
 func liveTagSuggestions(partial string) []string {
-	cache := LoadState()
 	seen := make(map[string]bool)
 	var out []string
-	for _, entry := range cache {
-		if entry.StatusByte != 0 {
+	for _, t := range completionTasks() {
+		if t.Status != "open" {
 			continue
 		}
-		for i := uint8(0); i < entry.TagCount; i++ {
-			tag := nullTrimmed(entry.Tags[i][:])
+		for _, tag := range t.Tags {
 			if seen[tag] || !strings.HasPrefix(tag, partial) {
 				continue
 			}
@@ -130,20 +137,30 @@ func liveTagSuggestions(partial string) []string {
 }
 
 func liveRefSuggestions(partial string) []string {
-	cache := LoadState()
 	var out []string
-	for _, entry := range cache {
-		// if entry.StatusByte != 0 {
-		// 	continue
-		// }
-		slug := nullTrimmed(entry.Slug[:])
-		title := nullTrimmed(entry.Title[:])
-		id := fmt.Sprintf("%d", entry.ID)
+	for _, t := range completionTasks() {
+		slug := slugFromFilename(t.Filename)
+		id := fmt.Sprintf("%d", t.ID)
 		if partial == "" || strings.HasPrefix(slug, partial) {
-			out = append(out, slug+"\t"+title)
+			out = append(out, slug+"\t"+t.Title)
 		}
 		if partial != "" && strings.HasPrefix(id, partial) {
-			out = append(out, id+"\t"+title)
+			out = append(out, id+"\t"+t.Title)
+		}
+	}
+	return out
+}
+
+// idSuggestions offers task ids (titled) whose id or slug starts with partial.
+func idSuggestions(partial string, skipID uint64) []string {
+	var out []string
+	for _, t := range completionTasks() {
+		id := fmt.Sprintf("%d", t.ID)
+		if t.ID == skipID {
+			continue
+		}
+		if partial == "" || strings.HasPrefix(id, partial) || strings.HasPrefix(slugFromFilename(t.Filename), partial) {
+			out = append(out, id+"\t"+t.Title)
 		}
 	}
 	return out
@@ -227,57 +244,29 @@ func relTargetCompletionFn(cmd *cobra.Command, args []string, toComplete string)
 	if len(args) != 1 {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-
-	sourcePath, _ := FindByRef(args[0])
-	var sourceID uint64
-	if sourcePath != "" {
-		sourceID, _ = idFromFilename(sourcePath)
-	}
-
-	cache := LoadState()
-	var out []string
-	for _, entry := range cache {
-		if entry.ID == sourceID {
-			continue
-		}
-		slug := nullTrimmed(entry.Slug[:])
-		title := nullTrimmed(entry.Title[:])
-		id := fmt.Sprintf("%d", entry.ID)
-		if toComplete == "" || strings.HasPrefix(slug, toComplete) || strings.HasPrefix(id, toComplete) {
-			out = append(out, id+"\t"+title)
-		}
-	}
-	return out, cobra.ShellCompDirectiveNoFileComp
+	source, _ := findTask(args[0])
+	return idSuggestions(toComplete, source.ID), cobra.ShellCompDirectiveNoFileComp
 }
 
 func unrelateTargetCompletionFn(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 	if len(args) != 1 {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-	path, err := FindByRef(args[0])
+	t, err := findTask(args[0])
 	if err != nil {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-	t, err := ParseTask(path)
-	if err != nil {
-		return nil, cobra.ShellCompDirectiveNoFileComp
+	titles := make(map[uint64]string)
+	for _, other := range completionTasks() {
+		titles[other.ID] = other.Title
 	}
-	if len(t.Relations) == 0 {
-		return nil, cobra.ShellCompDirectiveNoFileComp
-	}
-
-	cache := LoadState()
 	var out []string
 	for _, r := range t.Relations {
 		id := fmt.Sprintf("%d", r.TargetID)
 		if toComplete != "" && !strings.HasPrefix(id, toComplete) {
 			continue
 		}
-		desc := r.Type.String()
-		if entry, ok := cache[r.TargetID]; ok {
-			desc = r.Type.String() + ": " + nullTrimmed(entry.Title[:])
-		}
-		out = append(out, id+"\t"+desc)
+		out = append(out, id+"\t"+r.Type.String()+": "+titles[r.TargetID])
 	}
 	return out, cobra.ShellCompDirectiveNoFileComp
 }
@@ -295,22 +284,14 @@ func addRelationFlagCompletionFn(cmd *cobra.Command, args []string, toComplete s
 		return out, cobra.ShellCompDirectiveNoFileComp
 	}
 
-	cache := LoadState()
-	var out []string
-	for _, entry := range cache {
-		slug := nullTrimmed(entry.Slug[:])
-		title := nullTrimmed(entry.Title[:])
-		id := fmt.Sprintf("%d", entry.ID)
-		if toComplete == "" || strings.HasPrefix(id, toComplete) || strings.HasPrefix(slug, toComplete) {
-			out = append(out, id+"\t"+title)
-		}
-	}
-	return out, cobra.ShellCompDirectiveNoFileComp
+	return idSuggestions(toComplete, 0), cobra.ShellCompDirectiveNoFileComp
 }
 
 func init() {
 	refCommands := []*cobra.Command{
 		editCmd,
+		showCmd,
+		noteCmd,
 		closeCmd,
 		reopenCmd,
 		deleteCmd,
@@ -322,6 +303,13 @@ func init() {
 	}
 
 	listCmd.ValidArgsFunction = queryCompletionFn
+
+	attachCmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		if len(args) == 0 {
+			return liveRefSuggestions(toComplete), cobra.ShellCompDirectiveNoFileComp
+		}
+		return nil, cobra.ShellCompDirectiveDefault
+	}
 
 	relateCmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		switch len(args) {

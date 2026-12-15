@@ -21,7 +21,7 @@ var gritEngine = qlvm.New(
 		Field("parent", qlvm.String).
 		Field("child", qlvm.String).
 		Field("related", qlvm.String).
-		Field("created",  qlvm.Date).
+		Field("created", qlvm.Date).
 		Field("modified", qlvm.Date).
 		Prefix('.', "tags", qlvm.Contains).
 		Prefix('@', "status", qlvm.EQ).
@@ -29,7 +29,17 @@ var gritEngine = qlvm.New(
 		Suffix('?', qlvm.Exists()),
 )
 
-func taskResolver(t Task) qlvm.Resolver {
+// newResolver returns the query resolver for tasks. "blocked" means blocked
+// by a task that is still open: closing the blocker unblocks.
+func newResolver(all []Task) func(Task) qlvm.Resolver {
+	open := make(map[uint64]bool, len(all))
+	for _, t := range all {
+		open[t.ID] = t.Status == "open"
+	}
+	return func(t Task) qlvm.Resolver { return taskResolver(t, open) }
+}
+
+func taskResolver(t Task, open map[uint64]bool) qlvm.Resolver {
 	buckets := map[RelationType][]string{
 		RelRelated:   {},
 		RelParent:    {},
@@ -44,7 +54,7 @@ func taskResolver(t Task) qlvm.Resolver {
 		idStr := fmt.Sprintf("%d", r.TargetID)
 		buckets[r.Type] = append(buckets[r.Type], idStr)
 		allParts = append(allParts, idStr+":"+r.Type.String())
-		if r.Type == RelBlockedBy {
+		if r.Type == RelBlockedBy && open[r.TargetID] {
 			isBlocked = true
 		}
 	}
