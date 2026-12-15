@@ -30,3 +30,4 @@ The idea is to split the state file into two "zones":
 `.grit/.state.ext` - variable-length extension data, keyed by ID:
 `[ID uint64][TagCount uint16][tags...][RelCount uint16][rels...]`
 
+- 2026-12-15 14:36 obsolete: the binary state cache was removed (reading the Markdown directly is faster), so there are no limits left
