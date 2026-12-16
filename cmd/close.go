@@ -2,8 +2,6 @@ package cmd
 
 import (
 	"fmt"
-	"os"
-	"strings"
 
 	"github.com/spf13/cobra"
 )
@@ -13,41 +11,32 @@ var closeCmd = &cobra.Command{
 	Short: "Mark a task as closed",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return setStatus(args[0], "open", "closed")
+		return setStatusByRef(args[0], "closed")
 	},
 }
 
-func setStatus(ref, from, to string) error {
-	path, err := FindByRef(ref)
-	if err != nil {
-		return err
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	body := string(raw)
-	if !strings.Contains(body, "status: "+from) {
-		return fmt.Errorf("task is already %s", to)
-	}
-	body = strings.Replace(body, "status: "+from, "status: "+to, 1)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(body), 0644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
+var reopenCmd = &cobra.Command{
+	Use:   "reopen <id|slug>",
+	Short: "Reopen a closed task",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return setStatusByRef(args[0], "open")
+	},
+}
 
-	id, _ := idFromFilename(path)
-	if isPiped() {
-		fmt.Printf("%d\n", id)
-	} else {
-		fmt.Printf("grit: %s -> %s\n", ref, to)
+func setStatusByRef(ref, to string) error {
+	t, err := findTask(ref)
+	if err != nil {
+		return err
 	}
+	if err := setStatus(&t, to); err != nil {
+		return err
+	}
+	printDone(t.ID, fmt.Sprintf("grit: %d %s -> %s", t.ID, t.Title, to))
 	return nil
 }
 
 func init() {
 	rootCmd.AddCommand(closeCmd)
+	rootCmd.AddCommand(reopenCmd)
 }

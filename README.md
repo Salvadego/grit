@@ -64,37 +64,28 @@ relations: []
 The filename is `<millisecond-timestamp>-<slug>.md` - human-readable, sortable,
 collision-resistant without a central counter.
 
-### The state file
+Any other frontmatter keys you add by hand (`priority: high`) are kept when
+grit rewrites the file. Everything below the frontmatter is yours.
 
-`.grit/.state.bin` is a binary index of all tasks. It stores title, status,
-tags, relations, slug, and mtime for every file. On `grit list`, only files
-whose `mtime` changed since the last run are re-parsed. Everything else is
-served directly from the binary cache - no Markdown parsing, no file opens.
+### Assets
 
-**State file layout:**
-
-```
-[Magic: 4 bytes "GRIT"] [Version: 1 byte] [Padding: 1 byte] [Count: 8 bytes]
-[StateEntry x Count]
-```
-
-Each `StateEntry` is a fixed-width record:
+A task can have a folder next to its file, named like the file without `.md`.
+`grit attach` creates it:
 
 ```
-ID             uint64
-MTime          int64
-StatusByte     uint8
-TagCount       uint8
-RelationCount  uint8
-_              [5]uint8  (padding)
-Title          [256]byte
-Slug           [128]byte
-Tags           [32][64]byte
-Relations      [32]RelationEntry
+.grit/1776481293919-fix-the-auth-bug.md
+.grit/1776481293919-fix-the-auth-bug/screenshot.png
 ```
 
-On magic or version mismatch the state file is discarded and rebuilt from
-scratch automatically.
+Links are relative to the task file (`![](1776481293919-fix-the-auth-bug/screenshot.png)`),
+so they render in any Markdown viewer and on GitHub. Deleting the task deletes
+the folder.
+
+### No cache
+
+Every command reads the Markdown files directly. Listing 2,000 tasks takes
+about 20 ms, so there is no index to keep in sync. A `.grit/.state.bin` left
+over from older versions is unused and can be deleted.
 
 ---
 
@@ -118,6 +109,8 @@ Creates a new task file. Prints the new task ID to stdout - scriptable.
 grit add "Refactor the parser"
 grit add "Deploy to staging" -t devops,urgent
 grit add "Fix login" -t bug -r 1776481293919:blocks
+grit add "Fix login" --body "Steps to reproduce..."
+echo "long description" | grit add "Fix login" --body -
 
 # capture the ID in a script
 id=$(grit add "hotfix: nil deref" -t bug)
@@ -128,13 +121,13 @@ grit relate "$id" 1776481293919 blocks
 |      ------       |                             -------------                              |
 |   `-t, --tags`    |                          Comma-separated tags                          |
 | `-r, --relations` | Related task IDs, e.g. `-r 1776481293919` or `-r 1776481293919:blocks` |
+|     `--body`      |              Text under the title (`-` reads stdin)               |
 
 ---
 
 ### `grit list [query]`
 
-Lists tasks. Served from the state cache - disk access only for files that
-changed. Defaults to showing open tasks.
+Lists tasks. Defaults to showing open tasks.
 
 ```bash
 grit list                              # open tasks (default)
@@ -149,6 +142,7 @@ grit list "created > 2026-03-01"       # created after date
 grit list "modified > 2026-04-01"      # modified after date
 grit list "@open" --sort modified      # newest modified first
 grit list "@open" --sort created:asc   # oldest first
+grit list "@open AND NOT blocked"      # what can be worked on now
 ```
 
 **Batch operations:**
@@ -192,19 +186,75 @@ See [Scripting](#scripting) for examples.
 
 ### `grit edit <ref>`
 
-Opens a task in `$EDITOR` (falls back to `vi`).
+Opens a task in `$EDITOR` (falls back to `vi`), or with `--body` replaces
+the text under the title without opening an editor.
 
 ```bash
 grit edit 1776481293919       # by ID
 grit edit fix-the-auth-bug    # by slug
 grit edit auth                # by slug substring
+grit edit auth --body "new description"
+cat notes.md | grit edit auth --body -
+```
+
+---
+
+### `grit show <ref>`
+
+Prints the task file: frontmatter, title and body.
+
+```bash
+grit show auth
+```
+
+---
+
+### `grit note <ref> <text>`
+
+Appends a timestamped line to the end of the body. Consecutive notes form one
+Markdown list.
+
+```bash
+grit note auth "found it: token expiry was never checked"
+echo "longer note" | grit note auth -
+```
+
+```markdown
+- 2026-12-15 14:35 found it: token expiry was never checked
+```
+
+---
+
+### `grit attach <ref> <file>...`
+
+Copies files into the task's asset folder and prints one Markdown link per
+file. It never overwrites an existing asset.
+
+```bash
+grit attach auth ~/screenshot.png
+# ![screenshot.png](1776481293919-fix-the-auth-bug/screenshot.png)
+```
+
+In nvim, `:r !grit attach auth ~/screenshot.png` inserts the link at the
+cursor. To paste images straight into the folder with img-clip.nvim, point
+its directory at the current file's name:
+
+```lua
+require("img-clip").setup({
+  filetypes = {
+    markdown = {
+      relative_to_current_file = true,
+      dir_path = function() return vim.fn.expand("%:t:r") end,
+    },
+  },
+})
 ```
 
 ---
 
 ### `grit close <ref>`
 
-Marks a task as closed. Atomic write via tmp->rename.
+Marks a task as closed. Every write is atomic (tmp file, then rename).
 
 ```bash
 grit close 1776481293919
@@ -225,7 +275,8 @@ grit reopen auth
 
 ### `grit delete <ref>`
 
-Permanently deletes a task file and removes it from the state cache.
+Permanently deletes a task file, its asset folder, and every relation other
+tasks have to it.
 
 ```bash
 grit delete auth
@@ -234,10 +285,10 @@ grit rm 1776481293919
 
 ---
 
-### `grit relate <ref> <target-id> [type]`
+### `grit relate <ref> <target-ref> [type]`
 
 Adds a typed relation between two tasks. The inverse relation is written to
-the target file automatically.
+the target file automatically. The target is a ref too, so a slug works.
 
 ```bash
 grit relate auth 1776481293919             # related (default)
@@ -257,7 +308,7 @@ grit relate auth 1776481293919 child
 
 ---
 
-### `grit unrelate <ref> <target-id>`
+### `grit unrelate <ref> <target-ref>`
 
 Removes a relation between two tasks. Also removes the inverse.
 
@@ -288,15 +339,18 @@ grit completion fish | source
 ## Resolving tasks by `<ref>`
 
 All commands that operate on a single task accept a `<ref>` argument.
-Resolution order:
 
-1. **State cache** - match by ID prefix or slug (no disk scan)
-2. **Filesystem fallback** - `ReadDir` scan for cold start or cache miss
+1. An exact ID or exact slug always wins (`fix-the-auth-bug`).
+2. Otherwise the ref may be an ID prefix (`1776481`) or a slug substring
+   (`auth`), and it must match **exactly one** task.
 
-A `<ref>` matches if:
-- It is a prefix of the numeric ID (`1776481` matches `1776481293919`)
-- It exactly matches the slug (`fix-the-auth-bug`)
-- It is a substring of the slug (`auth` matches `fix-the-auth-bug`)
+An ambiguous ref is an error that lists the candidates; grit never guesses:
+
+```
+Error: "fix" matches 2 tasks, use the id:
+  1776481293919  fix-the-auth-bug
+  1776481439085  fix-logout
+```
 
 ---
 
@@ -314,7 +368,7 @@ stack-based query VM.
 |    `tags`    | string |         `tags contains 'bug'`         |
 |     `id`     | number |         `id >= 1776481000000`         |
 | `relations`  | string | `relations contains '1776481293919'`  |
-|  `blocked`   |  bool  |               `blocked`               |
+|  `blocked`   |  bool  |  `blocked` (by a task still open)     |
 |   `blocks`   | string |               `blocks?`               |
 | `blocked-by` | string | `blocked-by contains '1776481293919'` |
 |   `parent`   | string |               `parent?`               |
@@ -354,7 +408,7 @@ AND   OR   NOT   ( )
 |  `tags?`  |    `tags != ''` (has any tag)     |
 | `title?`  |           `title != ''`           |
 | `blocks?` | `blocks != ''` (blocks something) |
-| `parent?` |   `parent != ''` (has a parent)   |
+| `parent?` | `parent != ''` (is a parent of something) |
 
 ### Examples
 
@@ -376,20 +430,14 @@ grit list "@open" --sort modified:desc
 ```
 your-project/
 └── .grit/
-    ├── .state.bin                        <- binary cache index
     ├── 1776481293919-fix-the-auth-bug.md
+    ├── 1776481293919-fix-the-auth-bug/   <- optional assets
     ├── 1776481439085-write-release-notes.md
     └── ...
 ```
 
-Add `.grit/` to version control to share tasks with your team. Add
-`.grit/.state.bin` to `.gitignore` - it's a local cache and is always
-rebuildable.
-
-```gitignore
-.grit/.state.bin
-.grit/.state.bin.tmp
-```
+Add `.grit/` to version control to share tasks with your team. There is
+nothing to ignore.
 
 ---
 
@@ -458,6 +506,24 @@ grit list "@open" | \
 ---
 
 ## Changelog
+
+### Unreleased
+
+- **No cache** - the binary state file is gone. Reading the Markdown directly
+  is faster (about 20 ms vs 47 ms for 2,000 tasks) and removes the 32 tag and
+  32 relation limits.
+- **One write path** - every change rewrites the file through one function
+  that keeps the body and unknown frontmatter keys.
+- **Ambiguous refs are errors** - a ref matching several tasks lists them
+  instead of picking one.
+- **`blocked` ignores closed blockers** - `@open AND NOT blocked` lists the
+  tasks that can be worked on now.
+- **New commands** - `show`, `note`, `attach`.
+- **`--body -`** on `add` and `edit` reads the body from stdin; `edit --body`
+  no longer doubles every line break.
+- **`delete`** also removes the asset folder and relations pointing at the task.
+- **`relate`** accepts a slug as target and refuses self-relations.
+- **Batch actions** exit non-zero when any task fails.
 
 ### v1.1.0
 

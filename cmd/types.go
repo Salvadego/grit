@@ -3,9 +3,6 @@ package cmd
 import "strings"
 
 const TaskDir = ".grit"
-const StateFile = ".grit/.state.bin"
-const StateMagic uint32 = 0x47726954
-const StateVersion uint8 = 3
 
 type RelationType uint8
 
@@ -60,4 +57,6 @@ type Task struct {
 	Tags      []string
 	Relations []Relation
 	Filename  string
+	Extra     []string // frontmatter lines grit does not know, kept verbatim
+	Body      string   // everything after the frontmatter, title heading included
 }

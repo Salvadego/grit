@@ -2,18 +2,17 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 	"strings"
 )
 
-type batchAction func(path string, arg string) error
+type batchAction func(t *Task, arg string) error
 
 var batchActions = map[string]batchAction{
-	"close":  func(path string, _ string) error { return setStatusByPath(path, "open", "closed") },
-	"reopen": func(path string, _ string) error { return setStatusByPath(path, "closed", "open") },
-	"delete": func(path string, _ string) error { return deletePath(path) },
-	"tag":    addTagToPath,
-	"untag":  removeTagFromPath,
+	"close":  func(t *Task, _ string) error { return setStatus(t, "closed") },
+	"reopen": func(t *Task, _ string) error { return setStatus(t, "open") },
+	"delete": func(t *Task, _ string) error { return deleteTask(*t) },
+	"tag":    addTag,
+	"untag":  removeTag,
 }
 
 func execBatch(tasks []Task, rawAction string, confirm bool) error {
@@ -42,107 +41,59 @@ func execBatch(tasks []Task, rawAction string, confirm bool) error {
 		return nil
 	}
 
-	cache := LoadState()
-	cacheModified := false
 	var errs []string
 	okCount := 0
-
-	for _, t := range tasks {
-		if err := fn(t.Filename, arg); err != nil {
-			errs = append(errs, fmt.Sprintf("  %d: %v", t.ID, err))
+	for _, listed := range tasks {
+		// Re-read: an earlier action in this batch (a delete removing
+		// relations) may have rewritten this file.
+		t, err := findByID(listed.ID)
+		if err == nil {
+			err = fn(&t, arg)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("  %d: %v", listed.ID, err))
 			continue
 		}
-		switch verb {
-		case "delete":
-			delete(cache, t.ID)
-			cacheModified = true
-		case "close", "reopen":
-			if entry, exists := cache[t.ID]; exists {
-				entry.StatusByte = statusByte(map[string]string{
-					"close":  "closed",
-					"reopen": "open",
-				}[verb])
-				cache[t.ID] = entry
-				cacheModified = true
-			}
-		case "tag", "untag":
-			if entry, exists := cache[t.ID]; exists {
-				entry.MTime = 0
-				cache[t.ID] = entry
-				cacheModified = true
-			}
-		}
 		okCount++
-		if isPiped() {
-			fmt.Printf("%d\n", t.ID)
-		} else {
-			fmt.Printf("  %-16d  %s\n", t.ID, t.Title)
-		}
-	}
-
-	if cacheModified {
-		_ = SaveState(cache)
+		printDone(t.ID, fmt.Sprintf("  %-16d  %s", t.ID, t.Title))
 	}
 
 	if !isPiped() {
 		fmt.Printf("\ngrit: %d/%d succeeded\n", okCount, len(tasks))
 	}
 	if len(errs) > 0 {
-		fmt.Fprintf(os.Stderr, "grit: errors:\n%s\n", strings.Join(errs, "\n"))
+		return fmt.Errorf("%d failed:\n%s", len(errs), strings.Join(errs, "\n"))
 	}
-
 	return nil
 }
 
-func setStatusByPath(path, from, to string) error {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	body := string(raw)
-	if !strings.Contains(body, "status: "+from) {
-		return fmt.Errorf("already %s", to)
-	}
-	body = strings.Replace(body, "status: "+from, "status: "+to, 1)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(body), 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-func deletePath(path string) error {
-	return os.Remove(path)
-}
-
-func addTagToPath(path, tag string) error {
-	t, err := ParseTask(path)
-	if err != nil {
-		return err
-	}
-	for _, existing := range t.Tags {
-		if strings.EqualFold(existing, tag) {
-			return nil
-		}
-	}
-	t.Tags = append(t.Tags, tag)
-	return rewriteFrontmatter(path, t)
-}
-
-func removeTagFromPath(path, tag string) error {
-	t, err := ParseTask(path)
-	if err != nil {
-		return err
-	}
-	filtered := t.Tags[:0]
-	for _, existing := range t.Tags {
-		if !strings.EqualFold(existing, tag) {
-			filtered = append(filtered, existing)
-		}
-	}
-	if len(filtered) == len(t.Tags) {
+func addTag(t *Task, tag string) error {
+	if hasTag(t.Tags, tag) {
 		return nil
 	}
-	t.Tags = filtered
-	return rewriteFrontmatter(path, t)
+	t.Tags = append(t.Tags, tag)
+	return writeTask(*t)
+}
+
+func removeTag(t *Task, tag string) error {
+	kept := t.Tags[:0]
+	for _, existing := range t.Tags {
+		if !strings.EqualFold(existing, tag) {
+			kept = append(kept, existing)
+		}
+	}
+	if len(kept) == len(t.Tags) {
+		return nil
+	}
+	t.Tags = kept
+	return writeTask(*t)
+}
+
+func hasTag(tags []string, tag string) bool {
+	for _, t := range tags {
+		if strings.EqualFold(t, tag) {
+			return true
+		}
+	}
+	return false
 }
